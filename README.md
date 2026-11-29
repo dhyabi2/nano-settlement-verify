@@ -152,7 +152,7 @@ become a 2.1.0 hold; it never settles on an answer that is no witness. In short 
   does not hash to `previous`, 2.0.0 (which never asked for the previous block) raised
   `Disagreement` on the height; 2.1.0 records B as `unreadable` (`UnboundAnswer`) and
   settles on A and C.
-- **Permanent refusals.** A send whose previous block is a legacy open, receive or change
+- **Permanent holds.** A send whose previous block is a legacy open, receive or change
   block (other than the genesis open) cannot be bound by this version: that block hashes no
   balance, the send's hash fixes which block it is, and this version reads only that one
   block before the send (a check that walked further back down the chain could bind the
@@ -166,8 +166,15 @@ become a 2.1.0 hold; it never settles on an answer that is no witness. In short 
   `"ask_again_not_before": null`. `"ask_again"` keeps its meaning, true exactly when
   unsettled (`ask_again == not settled`, permanent or not), so a reader written for `/5`
   (`refusal` ? refuse : `ask_again` ? retry : serve) never serves such a record; only
-  `"permanent"` (with the null `"ask_again_not_before"`) says "do not retry". Never serve an
+  `"permanent"` (with the null `"ask_again_not_before"`) says "do not retry". This is a
+  permanent hold, not a refusal: the record still writes `"refusal": false`. Never serve an
   unsettled record.
+- **Vocabulary pin and `not_before`.** Because the `"exhausted"` stop reason now names
+  `permanent`, the `/6` stop-reason table has a new hash: `STOP_REASONS_SHA256` is
+  `13bdc8e3...` (`/4` and `/5` keep `10cd1fcb...`), so code that pinned the old value must
+  re-pin it. `NotCorroborated.not_before`, which 2.0.0 always set to a time when
+  `verify_corroborated` raised it, can now be None there (a permanent hold), as can
+  `Corroboration.not_before`; code that parses it must allow None.
 - **Rolling upgrades.** Only a 2.0.0 reader that checks `verify_receipt_vocabulary` refuses
   the `/6` records 2.1.0 writes: it returns False for every `/6` record (it knows `/3` to
   `/5` only), so such a reader serves nothing 2.1.0 wrote until it is upgraded. A 2.0.0
@@ -175,7 +182,7 @@ become a 2.1.0 hold; it never settles on an answer that is no witness. In short 
   `/6` record as a match; such a reader still fails closed on an unsettled one, permanent
   included, because a permanent `/6` record also has `"ask_again": true` (it is true
   exactly when unsettled) - but it does not see `permanent`, nor read the null
-  `"ask_again_not_before"` as "never", and retries a permanent refusal. Upgrade the readers before (or with) the
+  `"ask_again_not_before"` as "never", and retries a permanent hold. Upgrade the readers before (or with) the
   writers.
 - **Stored receipts are not re-judged.** A `/5` receipt that 2.0.0 settled on sparse or
   unbound answers still replays as a match under 2.1.0: `replay_receipt` checks order and
@@ -577,7 +584,7 @@ slack, or pass `not_after=None` to have no deadline.
   `UnbindableAmount`, a subclass of `UnboundAnswer`) with the reason "the previous block
   ... is a legacy receive block, which hashes no balance, so the amount cannot be bound
   from the hash" - a limit of the check, not a forgery. Such a send is `NotCorroborated`,
-  never settled on the node's `amount`, and the refusal is **permanent** for this version:
+  never settled on the node's `amount`, and the hold is **permanent** for this version (a hold, not a refusal: `"refusal"` stays false):
   the send's hash fixes its previous block, so this version cannot bind it from any node
   (a check that walked further back down the chain could). `NotCorroborated.permanent` (and
   `Corroboration.permanent`) is True, `not_before` is None, and the message says "do not
@@ -664,7 +671,7 @@ slack, or pass `not_after=None` to have no deadline.
   check has no deadline and no budget, so neither is a reason. The table of reasons and their
   meanings is written inline as `"stop_reasons"` with `"stop_reasons_sha256"` (computed like
   `node_states_sha256`, pinned as `nano_settlement_verify.quorum.STOP_REASONS_SHA256` =
-  `0eb556db32c7b048ecc1c49b4aba72bfc5d44fdcbc72eb26e97832849278a55e` for `/6`; `/4` and `/5`
+  `13bdc8e3ab54f16522906faf6afb2e75868f4a4e1365523d1958d18617c646c7` for `/6`; `/4` and `/5`
   pinned `10cd1fcb6b1e1d6d8c3669184a2be0d47697364bd6b13b246ad33cae8c1e1342`), and
   `verify_receipt_vocabulary` now checks it too. `Corroboration.stop` holds it (null in the
   JSON for one built by hand; not part of `==`), and a raised `Mismatch`, `Disagreement` or
@@ -1023,7 +1030,7 @@ pip install pytest
 python -m pytest -v
 ```
 
-1363 tests: for `verify`, the four acceptance cases, the amount compared exactly (one raw over or under is a `Mismatch`, never "at least"), the two ways it fails closed kept apart (a readable reply that names another amount, payee or operation is a `Mismatch` and refuses the sale; a reply that names no operation or no payee at all is a `NotANodeReply` and holds, so one endpoint that ignored `json_block` cannot accuse a buyer who paid or override the endpoints after it), the order's expiry (on time, late, exactly at the deadline, a missing or 0 `local_timestamp` as unknown time, unix and ISO deadlines, a deadline that is not a number at all, or is NaN or infinite, refused before the node is called, in the family a seller's own handler catches, and a Decimal or numpy deadline accepted and decided by its value, floored exactly, and a numpy float narrower than float64 or a deadline beyond 2**63 seconds refused), the error paths around them, the
+1381 tests: for `verify`, the four acceptance cases, the amount compared exactly (one raw over or under is a `Mismatch`, never "at least"), the two ways it fails closed kept apart (a readable reply that names another amount, payee or operation is a `Mismatch` and refuses the sale; a reply that names no operation or no payee at all is a `NotANodeReply` and holds, so one endpoint that ignored `json_block` cannot accuse a buyer who paid or override the endpoints after it), the order's expiry (on time, late, exactly at the deadline, a missing or 0 `local_timestamp` as unknown time, unix and ISO deadlines, a deadline that is not a number at all, or is NaN or infinite, refused before the node is called, in the family a seller's own handler catches, and a Decimal or numpy deadline accepted and decided by its value, floored exactly, and a numpy float narrower than float64 or a deadline beyond 2**63 seconds refused), the error paths around them, the
 a reply that is not a JSON object at all - a proxy's `"error"`, `["error"]`, a bare
 number - refused as `NotANodeReply` rather than read as a verdict by the `in` test, with an
 object reply and a real `error` answer as controls, and the same reply as exit 4 through the

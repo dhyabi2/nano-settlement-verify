@@ -2340,7 +2340,7 @@ def as_schema_4_or_5(record, schema):
 def test_the_record_with_permanent_is_schema_6(monkeypatch):
     """The record gained "permanent", and the "exhausted" stop reason now says a
     permanent receipt is not asked again, so the schema string says so and the
-    stop-reason table is re-pinned (deliberately: 10cd1fcb... -> 0eb556db...; 2.1.0 drafts pinned 9a507588...).
+    stop-reason table is re-pinned (deliberately: 10cd1fcb... -> 13bdc8e3...; 2.1.0 drafts pinned 9a507588... and 0eb556db...).
     The node-state pin is the one /3 pinned, so the same record relabelled /3
     still reads as that vocabulary; relabelled /4 or /5 it carries the wrong
     stop-reason table, and under any other schema it does not read at all."""
@@ -2349,7 +2349,7 @@ def test_the_record_with_permanent_is_schema_6(monkeypatch):
     assert record["schema"] == "nano_quorum.corroboration/6"
     assert nano_quorum.verify_receipt_vocabulary(record) is True
     assert record["node_states_sha256"] == "3db25e35737038c4d04d16d1306184d7b70746ab726794e6473bf4c51ad4448c"
-    assert record["stop_reasons_sha256"] == "0eb556db32c7b048ecc1c49b4aba72bfc5d44fdcbc72eb26e97832849278a55e"
+    assert record["stop_reasons_sha256"] == "13bdc8e3ab54f16522906faf6afb2e75868f4a4e1365523d1958d18617c646c7"
     record["schema"] = "nano_quorum.corroboration/3"
     # Relabelled /3 it still carries the /6-only "permanent" key, so it does not
     # read as /3; without that key it does.
@@ -3620,3 +3620,94 @@ def test_a_settled_receipt_with_an_unbindable_observation_is_not_permanent(monke
     assert replay["verdict"] == "match", replay["problems"]
     record["permanent"] = True
     assert nano_quorum.replay_receipt(record)["verdict"] == "mismatch"
+
+
+# --- replay: a list or dict where the record holds a string is a mismatch, not a crash ----
+
+
+def _with_unhashable(record, field, value):
+    """`record` with `field` ("order_rule" or a confirmed node's "payer_account") set to `value`."""
+    if field == "order_rule":
+        record["order_rule"] = value
+    else:
+        confirmed = [seen for seen in record["observations"] if seen["state"] == "confirmed"]
+        assert confirmed
+        confirmed[0]["payer_account"] = value
+    return record
+
+
+@pytest.mark.parametrize("value", [[], {}, ["seed-sha256"], {"as-given": 1}], ids=repr)
+@pytest.mark.parametrize("field", ["order_rule", "payer_account"])
+def test_replay_of_an_unhashable_order_rule_or_payer_is_a_mismatch_not_a_crash(monkeypatch, field, value):
+    """A list or dict "order_rule" (the `in ORDER_RULES` test) or confirmed
+    "payer_account" (the payer set) raised TypeError from replay_receipt instead
+    of failing closed. Each is a mismatch naming the field."""
+    record = _settled_record(monkeypatch)
+    assert nano_quorum.replay_receipt(record)["verdict"] == "match"
+    record = _with_unhashable(record, field, value)
+    for given in (record, json.dumps(record)):
+        out = nano_quorum.replay_receipt(given)
+        assert out["verdict"] == "mismatch", (field, value)
+        assert any(field in problem for problem in out["problems"]), out["problems"]
+
+
+@pytest.mark.parametrize("value", [[], {}], ids=repr)
+@pytest.mark.parametrize("field", ["order_rule", "payer_account"])
+def test_the_replay_cli_reports_an_unhashable_order_rule_or_payer_as_a_mismatch(
+        monkeypatch, tmp_path, capsys, field, value):
+    """`--replay` on such a record exits 1 with a mismatch and prints no traceback."""
+    record = _with_unhashable(_settled_record(monkeypatch), field, value)
+    stored = tmp_path / "receipt.json"
+    stored.write_text(json.dumps(record), encoding="utf-8")
+    assert nano_quorum._main(["--replay", str(stored)]) == 1
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["verdict"] == "mismatch"
+    assert "Traceback" not in captured.err
+
+
+def test_the_replay_cli_as_a_process_prints_no_traceback_for_an_unhashable_order_rule(monkeypatch, tmp_path):
+    """The same through `python3 -m nano_settlement_verify.quorum --replay`, as a stranger runs it."""
+    import subprocess
+    import sys
+
+    root = pathlib.Path(__file__).resolve().parent.parent
+    for field in ("order_rule", "payer_account"):
+        for value in ([], {}):
+            record = _with_unhashable(_settled_record(monkeypatch), field, value)
+            stored = tmp_path / "receipt.json"
+            stored.write_text(json.dumps(record), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-m", "nano_settlement_verify.quorum", "--replay", str(stored)],
+                cwd=root, capture_output=True, text=True,
+            )
+            assert proc.returncode == 1, (field, value, proc.stderr)
+            assert "Traceback" not in proc.stderr, proc.stderr
+            assert json.loads(proc.stdout)["verdict"] == "mismatch"
+
+
+@pytest.mark.parametrize("key", ["node_states", "stop_reasons"])
+@pytest.mark.parametrize("where", ["key", "value"])
+def test_verify_receipt_vocabulary_is_false_for_a_lone_surrogate_not_a_crash(monkeypatch, key, where):
+    """A table holding a lone surrogate ("\\ud800", valid JSON) has no UTF-8 form:
+    hashing it raised UnicodeEncodeError. It is not the pinned table: False."""
+    record = _settled_record(monkeypatch)
+    assert nano_quorum.verify_receipt_vocabulary(record) is True
+    table = record[key]
+    first = next(iter(table))
+    if where == "key":
+        table["\ud800"] = table.pop(first)
+    else:
+        table[first] = table[first] + "\ud800"
+    assert nano_quorum.verify_receipt_vocabulary(record) is False
+    text = json.dumps(record)
+    assert "\\ud800" in text
+    assert nano_quorum.verify_receipt_vocabulary(text) is False
+
+
+def test_the_exhausted_stop_reason_calls_a_permanent_receipt_a_hold_not_a_refusal():
+    """The record of a permanent receipt says "refusal": false, so the table that
+    explains it must not say it can never be bound or call it a refusal."""
+    text = nano_quorum.STOP_REASONS["exhausted"]
+    assert "can never be bound" not in text
+    assert "permanent hold, not a refusal" in text
+    assert nano_quorum.node_states_sha256(nano_quorum.STOP_REASONS) == nano_quorum.STOP_REASONS_SHA256

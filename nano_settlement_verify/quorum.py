@@ -771,9 +771,10 @@ STOP_REASONS = {
     "exhausted": (
         "every configured endpoint was asked and fewer than k reported the same confirmed "
         "send: the receipt is unsettled and ask_again is true (never serve it; when "
-        "permanent is also true, an endpoint showed the block can never be bound: do not "
-        "retry, and ask_again_not_before is null), or NotCorroborated is raised when fewer "
-        "than k answered at all"
+        "permanent is also true, an endpoint showed the send's previous block is a legacy "
+        "block that hashes no balance, so this version cannot bind its amount: a permanent "
+        "hold, not a refusal (refusal stays false): do not retry, and ask_again_not_before "
+        "is null), or NotCorroborated is raised when fewer than k answered at all"
     ),
     "mismatch": (
         "an endpoint reported the block confirmed and not the expected payment: Mismatch is "
@@ -789,7 +790,7 @@ STOP_REASONS = {
 # The hash of `STOP_REASONS` that RECEIPT_SCHEMA names, pinned as NODE_STATES_SHA256 is.
 # Re-pinned for /6, whose "exhausted" text names `permanent` (do not retry) while
 # keeping ask_again true for every unsettled receipt.
-STOP_REASONS_SHA256 = "0eb556db32c7b048ecc1c49b4aba72bfc5d44fdcbc72eb26e97832849278a55e"
+STOP_REASONS_SHA256 = "13bdc8e3ab54f16522906faf6afb2e75868f4a4e1365523d1958d18617c646c7"
 # The stop-reason table /4 and /5 wrote, before "exhausted" named `permanent`.
 _STOP_REASONS_SHA256_4_5 = "10cd1fcb6b1e1d6d8c3669184a2be0d47697364bd6b13b246ad33cae8c1e1342"
 
@@ -889,7 +890,13 @@ def verify_receipt_vocabulary(record) -> bool:
         table = record.get(key)
         if not isinstance(table, dict):
             return False
-        if not node_states_sha256(table) == record.get(key + "_sha256") == pinned:
+        try:
+            actual = node_states_sha256(table)
+        except UnicodeEncodeError:
+            # A lone surrogate ("\ud800" in the JSON) has no UTF-8 form, so the
+            # table cannot be the pinned one.
+            return False
+        if not actual == record.get(key + "_sha256") == pinned:
             return False
     return True
 
@@ -2417,7 +2424,10 @@ def replay_receipt(record) -> dict:
 
     # 1. The ask order follows from the configured order, the rule and the seed.
     rule, seed = record.get("order_rule"), record.get("order_seed")
-    if rule not in ORDER_RULES or (rule == "as-given") != (seed is None):
+    # isinstance first: a list or dict "order_rule" is unhashable, and the `in`
+    # would raise instead of recording the mismatch.
+    if (not isinstance(rule, str) or rule not in ORDER_RULES
+            or (rule == "as-given") != (seed is None)):
         problems.append(f"order_rule {rule!r} with order_seed {seed!r} is not a rule this schema has")
     else:
         try:
@@ -2450,8 +2460,16 @@ def replay_receipt(record) -> dict:
             reason, at = ("disagreement" if other else "mismatch"), position
             break
         if state == "confirmed":
-            if entry.get("payer_account"):
-                payers.add(entry["payer_account"])
+            payer = entry.get("payer_account")
+            if payer is not None and not isinstance(payer, str):
+                # The check writes a string or null; a list or dict is no
+                # record of it (and is unhashable, so the set would raise).
+                problems.append(
+                    f"observation {position} ({entry.get('rpc_url')!r}) has payer_account "
+                    f"{payer!r}, not a string or null"
+                )
+            elif payer:
+                payers.add(payer)
             if len(payers) > 1:
                 reason, at = "disagreement", position
                 break
